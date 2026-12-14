@@ -1,6 +1,6 @@
 """Write chart_data.h for the Flipper app from the Heads-Up Trainer's charts.
 
-Reads SOLVED and LEAGUE_RAISE in the trainer and works out each hand's action the
+Reads SOLVED, LEAGUE_RAISE and LIMP_RAISE in the trainer and works out each hand's action the
 way the trainer's chartAction() does, so the Flipper shows exactly what the
 trainer shows. Run it again after the charts change:
 
@@ -19,7 +19,7 @@ OUT = HERE / "chart_data.h"
 
 R = "AKQJT98765432"
 PROFILES = ["std", "league"]
-FOLD, NA = "0", "-"
+BLANK, NA = "0", "-"  # BLANK is the spot's passive action: fold, or check against a limp
 
 
 def ri(r):
@@ -68,8 +68,9 @@ def load(html):
     short = re.search(r"const STACKS_SHORT = \[([\d,\s]+)\];", html)
     mid = re.search(r"const STACKS_MID = \[([\d,\s]+)\];", html)
     league_raise = re.search(r"const LEAGUE_RAISE = parseRange\('([^']*)'\);", html)
-    if not (body and short and mid and league_raise):
-        sys.exit("Could not find SOLVED, STACKS_SHORT, STACKS_MID or LEAGUE_RAISE in the trainer")
+    limp_raise = re.search(r"const LIMP_RAISE = parseRange\('([^']*)'\);", html)
+    if not (body and short and mid and league_raise and limp_raise):
+        sys.exit("Could not find SOLVED, STACKS_SHORT, STACKS_MID, LEAGUE_RAISE or LIMP_RAISE in the trainer")
     js = body[1]
     js = re.sub(r"(\w+):\s", r'"\1": ', js)
     js = js.replace("'", '"')
@@ -80,66 +81,78 @@ def load(html):
         return parse_range(o) if isinstance(o, str) else {k: ranges(v) for k, v in o.items()}
 
     stacks = lambda m: [int(s) for s in m[1].split(",")]
-    return ranges(solved), stacks(short), stacks(mid), parse_range(league_raise[1])
+    return ranges(solved), stacks(short), stacks(mid), parse_range(league_raise[1]), parse_range(limp_raise[1])
 
 
 def main():
-    T, short, mid, LEAGUE_RAISE = load(HTML.read_text(encoding="utf-8"))
+    T, short, mid, LEAGUE_RAISE, LIMP_RAISE = load(HTML.read_text(encoding="utf-8"))
     stacks = short + mid
 
-    # Each spot: its name, its actions (first is "1" in the chart, then "2", "3"), the stacks it
-    # covers, and the action code for a hand, as in the trainer's chartAction().
+    # The action code for a hand in each spot, as in the trainer's chartAction(): "1"-"3" for the
+    # spot's actions, BLANK for fold (check against a limp), NA for a hand that never gets there.
     def push(p, s, h):
-        return "1" if h in T["push"][p][str(s)] else FOLD
+        return "1" if h in T["push"][p][str(s)] else BLANK
 
     def call(p, s, h):
-        return "1" if h in T["call"][p][str(s)] else FOLD
+        return "1" if h in T["call"][p][str(s)] else BLANK
 
     def open_(p, s, h):
         if h not in T["mopen"][str(s)]:
-            return FOLD
+            return BLANK
         return "1" if p == "std" or h in LEAGUE_RAISE else "2"
 
     def defend(p, s, h):
         for code, key in (("1", "reshove"), ("2", "three"), ("3", "flat")):
             if h in T[key][p][str(s)]:
                 return code
-        return FOLD
+        return BLANK
 
     def vjam(p, s, h):
         if h not in T["mopen"][str(s)] or (p == "league" and h not in LEAGUE_RAISE):
             return NA
-        return "1" if h in T["vjam"][p][str(s)] else FOLD
+        return "1" if h in T["vjam"][p][str(s)] else BLANK
 
+    def slimp(p, s, h):  # 5-15bb: all-in or check
+        return "1" if h in T["limpjam"][p][str(s)] else BLANK
+
+    def mlimp(p, s, h):  # 20-40bb: the deep-stack chart, as in the trainer
+        return "1" if h in LIMP_RAISE else BLANK
+
+    # Each spot: its id, its name, the stacks it covers, its actions (coded "1", "2", "3"), its
+    # passive action (coded BLANK), the spot it becomes when the stack crosses between 15bb and
+    # 20bb (the same seat), and its codes. OK on the Flipper steps through them in this order.
     spots = [
-        ("Push", ["SHOVE"], short, push),
-        ("Call", ["CALL"], short, call),
-        ("Open", ["RAISE", "LIMP"], mid, open_),
-        ("Defend", ["ALL-IN", "3-BET", "CALL"], mid, defend),
-        ("Call", ["CALL"], mid, vjam),
+        ("push", "Push", short, ["SHOVE"], "FOLD", "open", push),
+        ("call", "Call", short, ["CALL"], "FOLD", "defend", call),
+        ("slimp", "vs Limp", short, ["SHOVE"], "CHECK", "mlimp", slimp),
+        ("open", "Open", mid, ["RAISE", "LIMP"], "FOLD", "push", open_),
+        ("defend", "Defend", mid, ["ALL-IN", "3-BET", "CALL"], "FOLD", "call", defend),
+        ("vjam", "Call", mid, ["CALL"], "FOLD", "call", vjam),
+        ("mlimp", "vs Limp", mid, ["RAISE"], "CHECK", "slimp", mlimp),
     ]
+    index = {spot[0]: i for i, spot in enumerate(spots)}
 
     profile_blocks = []
     for p in PROFILES:
         spot_blocks = []
-        for name, actions, spot_stacks, fn in spots:
+        for _, name, spot_stacks, _, _, _, fn in spots:
             entries = []
             for s in stacks:
                 if s not in spot_stacks:
                     entries.append("            NULL,")
                     continue
                 grid = ["".join(fn(p, s, hand_at(i, j)) for j in range(13)) for i in range(13)]
-                played = sum(combos(hand_at(i, j)) for i in range(13) for j in range(13) if grid[i][j] not in (FOLD, NA))
+                played = sum(combos(hand_at(i, j)) for i in range(13) for j in range(13) if grid[i][j] not in (BLANK, NA))
                 pct = int(played * 100 / 1326 + 0.5)  # rounded as Math.round in the trainer
-                print(f"{p:6} {name:6} {s:2}bb: plays {pct}%")
+                print(f"{p:6} {name:7} {s:2}bb: plays {pct}%")
                 rows = "\n".join(f'            "{row}"' for row in grid)
                 entries.append(f"            /* {name} {s}bb, {pct}% */\n{rows},")
             spot_blocks.append(f"        {{ /* {name} */\n" + "\n".join(entries) + "\n        },")
         profile_blocks.append(f"    {{ /* {p} */\n" + "\n".join(spot_blocks) + "\n    },")
 
     spot_defs = "\n".join(
-        f'    {{"{name}", {0 if st is short else 1}, {len(acts)}, {{{", ".join(chr(34) + a + chr(34) for a in acts)}}}}},'
-        for name, acts, st, _ in spots
+        f'    {{"{name}", {0 if st is short else 1}, {len(acts)}, {{{", ".join(chr(34) + a + chr(34) for a in acts)}}}, "{blank}", {index[twin]}}}, /* {i}: {sid} */'
+        for i, (sid, name, st, acts, blank, twin, _) in enumerate(spots)
     )
     OUT.write_text(
         "/* Generated by gen_charts.py from heads-up-trainer.html. Do not edit by hand. */\n"
@@ -152,11 +165,13 @@ def main():
         "    uint8_t family; /* 0: the push/fold stacks, 1: the 20-40bb stacks */\n"
         "    uint8_t action_count;\n"
         "    const char* actions[3]; /* the actions coded '1', '2' and '3' in the charts */\n"
+        "    const char* blank; /* the action coded '0': fold, or check against a limp */\n"
+        "    uint8_t twin; /* the spot for the same seat on the other side of 15bb/20bb */\n"
         "} PfSpot;\n\n"
         f"#define PF_SPOT_COUNT {len(spots)}\n"
         "static const PfSpot PF_SPOTS[PF_SPOT_COUNT] = {\n" + spot_defs + "\n};\n\n"
         "/* [profile][spot][stack]: 13 rows of 13 hands, A to 2. Column > row is suited, column < row\n"
-        " * offsuit, column == row a pair. '1'-'3' is the spot's action, '0' fold, '-' a hand that never\n"
+        " * offsuit, column == row a pair. '1'-'3' is the spot's action, '0' its blank action, '-' a hand that never\n"
         " * reaches the spot. NULL where the spot isn't played at that stack.\n"
         " * Profile 0 standard, 1 low-stakes league. */\n"
         "static const char* const PF_CHARTS[2][PF_SPOT_COUNT][PF_STACK_COUNT] = {\n"

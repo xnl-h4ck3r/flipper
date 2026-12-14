@@ -27,34 +27,19 @@ static uint8_t family_of(uint8_t stack) {
     return stack < PF_SHORT_COUNT ? 0 : 1;
 }
 
-/* '1'-'3' for the spot's actions, '0' fold, '-' a hand that never reaches the spot. */
+/* '1'-'3' for the spot's actions, '0' its blank action (fold, or check against a limp), '-' a hand
+ * that never reaches the spot. */
 static char code_at(const PushFold* s, uint8_t stack, uint8_t row, uint8_t col) {
     return PF_CHARTS[s->profile][s->spot][stack][row * 13 + col];
 }
 
-/* A spot's place among the spots played at its stacks, and the spot at a place (the last if past it). */
-static uint8_t spot_place(uint8_t spot) {
-    uint8_t place = 0;
-    for(uint8_t i = 0; i < spot; i++)
-        if(PF_SPOTS[i].family == PF_SPOTS[spot].family) place++;
-    return place;
-}
-
-static uint8_t spot_count(uint8_t family) {
-    uint8_t count = 0;
-    for(uint8_t i = 0; i < PF_SPOT_COUNT; i++)
-        if(PF_SPOTS[i].family == family) count++;
-    return count;
-}
-
-static uint8_t spot_at_place(uint8_t family, uint8_t place) {
-    uint8_t found = 0;
-    for(uint8_t i = 0; i < PF_SPOT_COUNT; i++) {
-        if(PF_SPOTS[i].family != family) continue;
-        found = i;
-        if(place-- == 0) break;
-    }
-    return found;
+/* The next spot played at the same stacks, round again after the last. */
+static uint8_t next_spot(uint8_t spot) {
+    uint8_t next = spot;
+    do {
+        next = (next + 1) % PF_SPOT_COUNT;
+    } while(PF_SPOTS[next].family != PF_SPOTS[spot].family);
+    return next;
 }
 
 static void hand_name(uint8_t row, uint8_t col, char out[4]) {
@@ -65,7 +50,8 @@ static void hand_name(uint8_t row, uint8_t col, char out[4]) {
     out[3] = '\0';
 }
 
-/* Share of the 1,326 starting combos that play (don't fold), rounded as in the trainer. */
+/* Share of the 1,326 starting combos that play (don't fold, or raise rather than check), rounded
+ * as in the trainer. */
 static uint8_t played_pct(const PushFold* s) {
     uint32_t combos = 0;
     for(uint8_t r = 0; r < 13; r++) {
@@ -78,7 +64,7 @@ static uint8_t played_pct(const PushFold* s) {
 }
 
 /* An action's mark: solid for the spot's first action, a checker for its second, a ring for its
- * third, a dot for fold and nothing for a hand that never gets here. In the grid (size CELL) rings
+ * third, a dot for fold (or check) and nothing for a hand that never gets here. In the grid (size CELL) rings
  * and dots sit in the top-left 3x3, so neighbouring cells stay apart. */
 static void draw_mark(Canvas* canvas, int32_t x, int32_t y, uint8_t size, char code) {
     uint8_t inner = size == CELL ? CELL - 1 : size;
@@ -137,7 +123,7 @@ static void draw_callback(Canvas* canvas, void* ctx) {
     if(code == '-') {
         canvas_draw_str_aligned(canvas, 117, 27, AlignCenter, AlignCenter, "-");
     } else {
-        const char* act = code == '0' ? "FOLD" : spot->actions[code - '1'];
+        const char* act = code == '0' ? spot->blank : spot->actions[code - '1'];
         int32_t w = canvas_string_width(canvas, act) + 7;
         int32_t bx = 127 - w;
         if(code != '0') {
@@ -210,16 +196,13 @@ int32_t pushfold_app(void* p) {
             if(step) s->col = (s->col + 1) % 13;
             break;
         case InputKeyOk:
-            /* OK: the next spot at this stack. Hold OK: the next stack, keeping the spot's place
-             * (the button's first move, then the big blind's), so Push becomes Open at 20bb. */
-            if(ev.type == InputTypeShort) {
-                uint8_t family = PF_SPOTS[s->spot].family;
-                s->spot = spot_at_place(family, (spot_place(s->spot) + 1) % spot_count(family));
-            }
+            /* OK: the next spot at this stack. Hold OK: the next stack; between 15bb and 20bb the
+             * spot becomes its twin for the same seat (Push becomes Open, Call becomes Defend). */
+            if(ev.type == InputTypeShort) s->spot = next_spot(s->spot);
             if(ev.type == InputTypeLong) {
-                uint8_t place = spot_place(s->spot);
-                s->stack = (s->stack + 1) % PF_STACK_COUNT;
-                s->spot = spot_at_place(family_of(s->stack), place);
+                uint8_t stack = (s->stack + 1) % PF_STACK_COUNT;
+                if(family_of(stack) != family_of(s->stack)) s->spot = PF_SPOTS[s->spot].twin;
+                s->stack = stack;
             }
             break;
         case InputKeyBack:
