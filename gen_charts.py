@@ -1,7 +1,8 @@
-"""Write chart_data.h for the Flipper app from the trainer's push/fold charts.
+"""Write chart_data.h for the Flipper app from the Heads-Up Trainer's charts.
 
-Reads the SOLVED object in the Heads-Up Trainer, so the Flipper shows exactly
-what the trainer shows. Run it again after the charts change:
+Reads SOLVED and LEAGUE_RAISE in the trainer and works out each hand's action the
+way the trainer's chartAction() does, so the Flipper shows exactly what the
+trainer shows. Run it again after the charts change:
 
     python gen_charts.py [path/to/heads-up-trainer.html]
 
@@ -18,7 +19,7 @@ OUT = HERE / "chart_data.h"
 
 R = "AKQJT98765432"
 PROFILES = ["std", "league"]
-CHARTS = ["push", "call"]
+FOLD, NA = "0", "-"
 
 
 def ri(r):
@@ -62,47 +63,104 @@ def combos(h):
     return 6 if len(h) == 2 else 4 if h[2] == "s" else 12
 
 
-def load_solved(html):
+def load(html):
     body = re.search(r"const SOLVED = (\{.*?\n  \});", html, re.S)
-    stacks = re.search(r"const STACKS_SHORT = \[([\d,\s]+)\];", html)
-    if not body or not stacks:
-        sys.exit("Could not find SOLVED or STACKS_SHORT in the trainer")
+    short = re.search(r"const STACKS_SHORT = \[([\d,\s]+)\];", html)
+    mid = re.search(r"const STACKS_MID = \[([\d,\s]+)\];", html)
+    league_raise = re.search(r"const LEAGUE_RAISE = parseRange\('([^']*)'\);", html)
+    if not (body and short and mid and league_raise):
+        sys.exit("Could not find SOLVED, STACKS_SHORT, STACKS_MID or LEAGUE_RAISE in the trainer")
     js = body[1]
     js = re.sub(r"(\w+):\s", r'"\1": ', js)
     js = js.replace("'", '"')
     js = re.sub(r",(\s*[}\]])", r"\1", js)
-    return json.loads(js), [int(s) for s in stacks[1].split(",")]
+    solved = json.loads(js)
+
+    def ranges(o):
+        return parse_range(o) if isinstance(o, str) else {k: ranges(v) for k, v in o.items()}
+
+    stacks = lambda m: [int(s) for s in m[1].split(",")]
+    return ranges(solved), stacks(short), stacks(mid), parse_range(league_raise[1])
 
 
 def main():
-    solved, stacks = load_solved(HTML.read_text(encoding="utf-8"))
-    blocks = []
-    for p in PROFILES:
-        chart_blocks = []
-        for c in CHARTS:
-            stack_rows = []
-            for s in stacks:
-                rng = parse_range(solved[c][p][str(s)])
-                rows = []
-                for i in range(13):
-                    bits = sum(1 << j for j in range(13) if hand_at(i, j) in rng)
-                    rows.append(f"0x{bits:04X}")
-                pct = round(sum(combos(h) for h in rng) / 13.26)
-                print(f"{p:6} {c:4} {s:2}bb: {pct}% of hands")
-                stack_rows.append(f"            {{{', '.join(rows)}}}, /* {s}bb, {pct}% */")
-            chart_blocks.append(f"        {{ /* {c} */\n" + "\n".join(stack_rows) + "\n        },")
-        blocks.append(f"    {{ /* {p} */\n" + "\n".join(chart_blocks) + "\n    },")
+    T, short, mid, LEAGUE_RAISE = load(HTML.read_text(encoding="utf-8"))
+    stacks = short + mid
 
+    # Each spot: its name, its actions (first is "1" in the chart, then "2", "3"), the stacks it
+    # covers, and the action code for a hand, as in the trainer's chartAction().
+    def push(p, s, h):
+        return "1" if h in T["push"][p][str(s)] else FOLD
+
+    def call(p, s, h):
+        return "1" if h in T["call"][p][str(s)] else FOLD
+
+    def open_(p, s, h):
+        if h not in T["mopen"][str(s)]:
+            return FOLD
+        return "1" if p == "std" or h in LEAGUE_RAISE else "2"
+
+    def defend(p, s, h):
+        for code, key in (("1", "reshove"), ("2", "three"), ("3", "flat")):
+            if h in T[key][p][str(s)]:
+                return code
+        return FOLD
+
+    def vjam(p, s, h):
+        if h not in T["mopen"][str(s)] or (p == "league" and h not in LEAGUE_RAISE):
+            return NA
+        return "1" if h in T["vjam"][p][str(s)] else FOLD
+
+    spots = [
+        ("Push", ["SHOVE"], short, push),
+        ("Call", ["CALL"], short, call),
+        ("Open", ["RAISE", "LIMP"], mid, open_),
+        ("Defend", ["ALL-IN", "3-BET", "CALL"], mid, defend),
+        ("Call", ["CALL"], mid, vjam),
+    ]
+
+    profile_blocks = []
+    for p in PROFILES:
+        spot_blocks = []
+        for name, actions, spot_stacks, fn in spots:
+            entries = []
+            for s in stacks:
+                if s not in spot_stacks:
+                    entries.append("            NULL,")
+                    continue
+                grid = ["".join(fn(p, s, hand_at(i, j)) for j in range(13)) for i in range(13)]
+                played = sum(combos(hand_at(i, j)) for i in range(13) for j in range(13) if grid[i][j] not in (FOLD, NA))
+                pct = int(played * 100 / 1326 + 0.5)  # rounded as Math.round in the trainer
+                print(f"{p:6} {name:6} {s:2}bb: plays {pct}%")
+                rows = "\n".join(f'            "{row}"' for row in grid)
+                entries.append(f"            /* {name} {s}bb, {pct}% */\n{rows},")
+            spot_blocks.append(f"        {{ /* {name} */\n" + "\n".join(entries) + "\n        },")
+        profile_blocks.append(f"    {{ /* {p} */\n" + "\n".join(spot_blocks) + "\n    },")
+
+    spot_defs = "\n".join(
+        f'    {{"{name}", {0 if st is short else 1}, {len(acts)}, {{{", ".join(chr(34) + a + chr(34) for a in acts)}}}}},'
+        for name, acts, st, _ in spots
+    )
     OUT.write_text(
         "/* Generated by gen_charts.py from heads-up-trainer.html. Do not edit by hand. */\n"
-        "#pragma once\n#include <stdint.h>\n\n"
+        "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n\n"
         f"#define PF_STACK_COUNT {len(stacks)}\n"
+        f"#define PF_SHORT_COUNT {len(short)} /* the first stacks are push/fold; the rest are 20-40bb */\n"
         f"static const uint8_t PF_STACKS[PF_STACK_COUNT] = {{{', '.join(map(str, stacks))}}};\n\n"
-        "/* [profile][chart][stack][row]: bit col is set when the hand at (row, col) is in range.\n"
-        " * Profile 0 standard, 1 low-stakes league. Chart 0 button shoves, 1 big blind calls.\n"
-        " * Rows and columns run A to 2: col > row is suited, col < row offsuit, col == row a pair. */\n"
-        "static const uint16_t PF_CHARTS[2][2][PF_STACK_COUNT][13] = {\n"
-        + "\n".join(blocks)
+        "typedef struct {\n"
+        "    const char* name;\n"
+        "    uint8_t family; /* 0: the push/fold stacks, 1: the 20-40bb stacks */\n"
+        "    uint8_t action_count;\n"
+        "    const char* actions[3]; /* the actions coded '1', '2' and '3' in the charts */\n"
+        "} PfSpot;\n\n"
+        f"#define PF_SPOT_COUNT {len(spots)}\n"
+        "static const PfSpot PF_SPOTS[PF_SPOT_COUNT] = {\n" + spot_defs + "\n};\n\n"
+        "/* [profile][spot][stack]: 13 rows of 13 hands, A to 2. Column > row is suited, column < row\n"
+        " * offsuit, column == row a pair. '1'-'3' is the spot's action, '0' fold, '-' a hand that never\n"
+        " * reaches the spot. NULL where the spot isn't played at that stack.\n"
+        " * Profile 0 standard, 1 low-stakes league. */\n"
+        "static const char* const PF_CHARTS[2][PF_SPOT_COUNT][PF_STACK_COUNT] = {\n"
+        + "\n".join(profile_blocks)
         + "\n};\n",
         encoding="utf-8",
         newline="\n",
