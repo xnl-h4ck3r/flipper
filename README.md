@@ -1,6 +1,6 @@
 # Push/Fold for Flipper Zero
 
-The [Heads-Up Trainer](../HeadsUpTrainer)'s heads-up charts (no ante) on a Flipper Zero: push/fold at 5–15bb, and the solved charts for 20–40bb. It also has the trainer's drill: you're dealt a hand in a spot, choose what to do, and see the chart.
+Heads-up no-limit hold'em preflop charts (no ante) on a Flipper Zero, from the Heads-Up Trainer (a separate project): push/fold at 5–15bb, and the solved charts for 20–40bb. It also has the trainer's drill: you're dealt a hand in a spot, choose what to do, and see the chart.
 
 ## The menu
 
@@ -96,3 +96,7 @@ python gen_charts.py
 ```
 
 If the trainer is somewhere else, give its path: `python gen_charts.py path\to\heads-up-trainer.html`.
+
+## License
+
+MIT: see [LICENSE](LICENSE).
