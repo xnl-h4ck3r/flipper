@@ -1,0 +1,11 @@
+App(
+    appid="pushfold",
+    name="Push/Fold",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="pushfold_app",
+    stack_size=2 * 1024,
+    fap_category="Games",
+    fap_version="1.0",
+    fap_icon="pushfold.png",
+    fap_description="Heads-up push/fold charts from the Heads-Up Trainer",
+)
