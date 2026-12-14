@@ -118,41 +118,100 @@ def main():
     def mlimp(p, s, h):  # 20-40bb: the deep-stack chart, as in the trainer
         return "1" if h in LIMP_RAISE else BLANK
 
-    # Each spot: its id, its name, the stacks it covers, its actions (coded "1", "2", "3"), its
-    # passive action (coded BLANK), the spot it becomes when the stack crosses between 15bb and
-    # 20bb (the same seat), and its codes. OK on the Flipper steps through them in this order.
+    # Each spot, as the app shows it. The chart codes "0"-"3" stand for the trainer's actions in
+    # `trainer` (code "0" first). `labels` are the drill's buttons for fold, call and raise, None
+    # where the trainer's drill doesn't offer one. `twin` is the spot for the same seat on the
+    # other side of 15bb/20bb. OK on the Flipper steps through the spots in this order.
     spots = [
-        ("push", "Push", short, ["SHOVE"], "FOLD", "open", push),
-        ("call", "Call", short, ["CALL"], "FOLD", "defend", call),
-        ("slimp", "vs Limp", short, ["SHOVE"], "CHECK", "mlimp", slimp),
-        ("open", "Open", mid, ["RAISE", "LIMP"], "FOLD", "push", open_),
-        ("defend", "Defend", mid, ["ALL-IN", "3-BET", "CALL"], "FOLD", "call", defend),
-        ("vjam", "Call", mid, ["CALL"], "FOLD", "call", vjam),
-        ("mlimp", "vs Limp", mid, ["RAISE"], "CHECK", "slimp", mlimp),
+        dict(id="push", name="Push", stacks=short, actions=["SHOVE"], blank="FOLD", twin="open", fn=push,
+             seat="Button", situation="You act first", trainer=["fold", "shove"], labels=["Fold", None, "All-in"]),
+        dict(id="call", name="Call", stacks=short, actions=["CALL"], blank="FOLD", twin="defend", fn=call,
+             seat="Big blind", situation="They went all-in", trainer=["fold", "call"], labels=["Fold", "Call", None]),
+        dict(id="slimp", name="vs Limp", stacks=short, actions=["SHOVE"], blank="CHECK", twin="mlimp", fn=slimp,
+             seat="Big blind", situation="They limped", trainer=["call", "shove"], labels=[None, "Check", "All-in"]),
+        dict(id="open", name="Open", stacks=mid, actions=["RAISE", "LIMP"], blank="FOLD", twin="push", fn=open_,
+             seat="Button", situation="You act first", trainer=["fold", "raise", "call"], labels=["Fold", "Limp", "Raise"]),
+        dict(id="defend", name="Defend", stacks=mid, actions=["ALL-IN", "3-BET", "CALL"], blank="FOLD", twin="call", fn=defend,
+             seat="Big blind", situation="They raised", trainer=["fold", "shove", "three", "call"], labels=["Fold", "Call", "Re-raise"]),
+        dict(id="vjam", name="Call", stacks=mid, actions=["CALL"], blank="FOLD", twin="call", fn=vjam,
+             seat="Button", situation="You raised, they went all-in", trainer=["fold", "call"], labels=["Fold", "Call", None]),
+        dict(id="mlimp", name="vs Limp", stacks=mid, actions=["RAISE"], blank="CHECK", twin="slimp", fn=mlimp,
+             seat="Big blind", situation="They limped", trainer=["call", "raise"], labels=[None, "Check", "Raise"]),
     ]
-    index = {spot[0]: i for i, spot in enumerate(spots)}
+    index = {spot["id"]: i for i, spot in enumerate(spots)}
 
-    profile_blocks = []
+    # The drill's answers, as the trainer's norm(): every bet or raise is "r".
+    def answer(act):
+        return {"fold": "f", "call": "c"}.get(act, "r")
+
+    BLUFF_ACTS = {"three", "four", "jam"}
+    WHEEL_ACES = ["A5s", "A4s", "A3s", "A2s"]
+
+    def bluffy(h):
+        rv = 14 - ri(h[1])
+        return len(h) == 3 and h[2] == "s" and (rv <= 5 if h[0] == "A" else rv <= 9)
+
+    def close_alts(act_at, i, j):
+        """The trainer's closeAlts(): other actions that are also fine on a borderline hand."""
+        act = act_at(i, j)
+        if act == "na":
+            return set()
+        hand = hand_at(i, j)
+        alts = set()
+        if hand in WHEEL_ACES[1:]:
+            k = ri(WHEEL_ACES[WHEEL_ACES.index(hand) - 1][1])
+            up = act_at(0, k)
+            if up in BLUFF_ACTS and up != act:
+                alts.add(up)
+        for dr, dc in ([(1, 1)] if i == j else [(1, 0), (0, 1)]):
+            rr, cc = i + dr, j + dc
+            if rr > 12 or cc > 12 or (rr == cc and i != j):
+                continue
+            a = act_at(rr, cc)
+            if a in BLUFF_ACTS and bluffy(hand_at(rr, cc)) and act not in BLUFF_ACTS:
+                continue
+            if a != act and a != "na":
+                alts.add(a)
+        return alts
+
+    chart_blocks, alt_blocks = [], []
     for p in PROFILES:
-        spot_blocks = []
-        for _, name, spot_stacks, _, _, _, fn in spots:
-            entries = []
+        chart_spots, alt_spots = [], []
+        for sp in spots:
+            charts, alts = [], []
             for s in stacks:
-                if s not in spot_stacks:
-                    entries.append("            NULL,")
+                if s not in sp["stacks"]:
+                    charts.append("            NULL,")
+                    alts.append("            NULL,")
                     continue
-                grid = ["".join(fn(p, s, hand_at(i, j)) for j in range(13)) for i in range(13)]
+                grid = ["".join(sp["fn"](p, s, hand_at(i, j)) for j in range(13)) for i in range(13)]
+                act_at = lambda i, j: "na" if grid[i][j] == NA else sp["trainer"][int(grid[i][j])]
+                alt_grid = []
+                for i in range(13):
+                    row = ""
+                    for j in range(13):
+                        right = answer(act_at(i, j)) if grid[i][j] != NA else None
+                        mask = sum({"f": 1, "c": 2, "r": 4}[x] for x in {answer(a) for a in close_alts(act_at, i, j)} if x != right)
+                        row += str(mask)
+                    alt_grid.append(row)
                 played = sum(combos(hand_at(i, j)) for i in range(13) for j in range(13) if grid[i][j] not in (BLANK, NA))
                 pct = int(played * 100 / 1326 + 0.5)  # rounded as Math.round in the trainer
-                print(f"{p:6} {name:7} {s:2}bb: plays {pct}%")
-                rows = "\n".join(f'            "{row}"' for row in grid)
-                entries.append(f"            /* {name} {s}bb, {pct}% */\n{rows},")
-            spot_blocks.append(f"        {{ /* {name} */\n" + "\n".join(entries) + "\n        },")
-        profile_blocks.append(f"    {{ /* {p} */\n" + "\n".join(spot_blocks) + "\n    },")
+                mixed = sum(c != "0" for row in alt_grid for c in row)
+                print(f"{p:6} {sp['name']:7} {s:2}bb: plays {pct}%, {mixed} mixed hands")
+                charts.append(f"            /* {sp['name']} {s}bb, {pct}% */\n" + "\n".join(f'            "{r}"' for r in grid) + ",")
+                alts.append(f"            /* {sp['name']} {s}bb */\n" + "\n".join(f'            "{r}"' for r in alt_grid) + ",")
+            chart_spots.append(f"        {{ /* {sp['name']} */\n" + "\n".join(charts) + "\n        },")
+            alt_spots.append(f"        {{ /* {sp['name']} */\n" + "\n".join(alts) + "\n        },")
+        chart_blocks.append(f"    {{ /* {p} */\n" + "\n".join(chart_spots) + "\n    },")
+        alt_blocks.append(f"    {{ /* {p} */\n" + "\n".join(alt_spots) + "\n    },")
 
+    q = lambda x: "NULL" if x is None else f'"{x}"'
     spot_defs = "\n".join(
-        f'    {{"{name}", {0 if st is short else 1}, {len(acts)}, {{{", ".join(chr(34) + a + chr(34) for a in acts)}}}, "{blank}", {index[twin]}}}, /* {i}: {sid} */'
-        for i, (sid, name, st, acts, blank, twin, _) in enumerate(spots)
+        f'    {{{q(sp["name"])}, {0 if sp["stacks"] is short else 1}, {len(sp["actions"])}, '
+        f'{{{", ".join(q(a) for a in sp["actions"])}}}, {q(sp["blank"])}, {index[sp["twin"]]},\n'
+        f'     {q(sp["seat"])}, {q(sp["situation"])}, {q("".join(answer(t) for t in sp["trainer"]))}, '
+        f'{{{", ".join(q(x) for x in sp["labels"])}}}}}, /* {i}: {sp["id"]} */'
+        for i, sp in enumerate(spots)
     )
     OUT.write_text(
         "/* Generated by gen_charts.py from heads-up-trainer.html. Do not edit by hand. */\n"
@@ -167,15 +226,24 @@ def main():
         "    const char* actions[3]; /* the actions coded '1', '2' and '3' in the charts */\n"
         "    const char* blank; /* the action coded '0': fold, or check against a limp */\n"
         "    uint8_t twin; /* the spot for the same seat on the other side of 15bb/20bb */\n"
+        "    const char* seat;\n"
+        "    const char* situation; /* as the trainer's drill puts it */\n"
+        "    const char* answers; /* the drill answer for codes '0'-'3': 'f' fold, 'c' call, check or limp, 'r' any bet */\n"
+        "    const char* labels[3]; /* the drill's buttons for fold, call and raise; NULL where there is none */\n"
         "} PfSpot;\n\n"
         f"#define PF_SPOT_COUNT {len(spots)}\n"
         "static const PfSpot PF_SPOTS[PF_SPOT_COUNT] = {\n" + spot_defs + "\n};\n\n"
         "/* [profile][spot][stack]: 13 rows of 13 hands, A to 2. Column > row is suited, column < row\n"
-        " * offsuit, column == row a pair. '1'-'3' is the spot's action, '0' its blank action, '-' a hand that never\n"
-        " * reaches the spot. NULL where the spot isn't played at that stack.\n"
+        " * offsuit, column == row a pair. '1'-'3' is the spot's action, '0' its blank action, '-' a hand that\n"
+        " * never reaches the spot. NULL where the spot isn't played at that stack.\n"
         " * Profile 0 standard, 1 low-stakes league. */\n"
         "static const char* const PF_CHARTS[2][PF_SPOT_COUNT][PF_STACK_COUNT] = {\n"
-        + "\n".join(profile_blocks)
+        + "\n".join(chart_blocks)
+        + "\n};\n\n"
+        "/* Mixed hands, laid out as PF_CHARTS: the other drill answers that also count, as the trainer's\n"
+        " * closeAlts(), as a digit: fold 1 + call 2 + raise 4. '0' for none. */\n"
+        "static const char* const PF_ALTS[2][PF_SPOT_COUNT][PF_STACK_COUNT] = {\n"
+        + "\n".join(alt_blocks)
         + "\n};\n",
         encoding="utf-8",
         newline="\n",
